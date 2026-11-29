@@ -20,7 +20,7 @@ class ProblemBaseDto {
     example: 2,
     nullable: true,
     type: Number,
-    description: 'Tipo que as palavras-chave da legenda indicam (dica)',
+    description: 'Tipo que a IA escolheu pela foto (dica; o tipo gravado é o do usuário)',
   })
   idTipoSugerido!: number | null;
 
@@ -36,8 +36,22 @@ class ProblemBaseDto {
   @ApiProperty({ nullable: true, type: String })
   descricao!: string | null;
 
-  @ApiProperty({ description: 'Legenda gerada pela VLM' })
+  @ApiProperty({
+    example: 'pothole (confiança 0.87)',
+    description:
+      'Resumo da classificação da IA (fica em imagens.descricao_vlm)',
+  })
   descricaoVlm!: string;
+
+  @ApiProperty({
+    example: 'pothole',
+    description:
+      'Rótulo escolhido pela IA (not_a_problem quando não é problema)',
+  })
+  rotuloIa!: string;
+
+  @ApiProperty({ example: 0.87, description: 'Confiança da IA, de 0 a 1' })
+  confiancaIa!: number;
 }
 
 export class ProblemResponseDto extends ProblemBaseDto {

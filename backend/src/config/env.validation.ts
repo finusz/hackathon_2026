@@ -106,7 +106,7 @@ export class EnvironmentVariables {
   @Type(() => Number)
   @IsInt()
   @Min(1000)
-  VLM_TIMEOUT_MS = 15000;
+  VLM_TIMEOUT_MS = 30000;
 
   // --- ViaCEP (endereço completo a partir do CEP) ---
   @IsUrl({ require_tld: false, require_protocol: true })

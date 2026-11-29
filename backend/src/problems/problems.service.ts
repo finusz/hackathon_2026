@@ -13,8 +13,7 @@ import { LocalidadesRepository } from '../localidades/localidades.repository';
 import { LocalidadesService } from '../localidades/localidades.service';
 import { StorageService } from '../storage/storage.service';
 import { TiposOcorrenciaRepository } from '../tipos-ocorrencia/tipos-ocorrencia.repository';
-import { ProblemMatcherService } from '../vision/problem-matcher.service';
-import { VisionService } from '../vision/vision.service';
+import { Classificacao, VisionService } from '../vision/vision.service';
 import { CreateProblemDto } from './dto/create-problem.dto';
 import { ProblemDetailDto } from './dto/problem-detail.dto';
 import {
@@ -40,14 +39,14 @@ export class ProblemsService {
     private readonly tipos: TiposOcorrenciaRepository,
     private readonly storage: StorageService,
     private readonly vision: VisionService,
-    private readonly matcher: ProblemMatcherService,
   ) {}
 
   /**
    * Fluxo síncrono:
    *  1. confere o tipo escolhido e completa o endereço pelo CEP (ViaCEP);
-   *  2. VLM descreve a imagem e a legenda é comparada às palavras-chave;
-   *  3. sobe a imagem no MinIO (aprovada ou rejeitada, ambas ficam guardadas);
+   *  2. sobe a imagem no MinIO (aprovada ou rejeitada, ambas ficam guardadas);
+   *  3. a VLM baixa a imagem por uma URL interna e escolhe um rótulo de
+   *     `rotulos_vlm` (ou not_a_problem); se a VLM falhar, remove a imagem;
    *  4. transação: localidade → imagem → ocorrência → ordem de serviço
    *     (esta só quando aprovada);
    *  5. se a transação falhar, remove o objeto do MinIO;
@@ -64,18 +63,23 @@ export class ProblemsService {
     }
     const endereco = await this.enderecos.resolve(dto.cep);
 
-    // 2) Descreve e valida.
-    const { caption } = await this.vision.describe(
-      image.buffer,
-      image.mimeType,
-    );
-    const match = await this.matcher.match(caption);
-    const statusImagem = match.matched
+    // 2) Upload: a VLM baixa a imagem do MinIO.
+    const objectKey = await this.storage.upload(image.buffer, image.mimeType);
+
+    // 3) Classificação.
+    let ia: Classificacao;
+    try {
+      ia = await this.vision.classify(
+        await this.storage.getInternalUrl(objectKey),
+      );
+    } catch (err) {
+      await this.removeOrphan(objectKey);
+      throw err;
+    }
+    const statusImagem = ia.aprovada
       ? StatusImagem.APROVADA
       : StatusImagem.REJEITADA;
-
-    // 3) Upload.
-    const objectKey = await this.storage.upload(image.buffer, image.mimeType);
+    const descricaoVlm = `${ia.rotulo} (confiança ${ia.confianca.toFixed(2)})`;
 
     // 4) Persistência.
     const createdAt = new Date();
@@ -84,7 +88,7 @@ export class ProblemsService {
       ids = await this.db.transaction(async (conn) => {
         await this.localidades.save(endereco, conn);
         const idImagem = await this.problems.createImagem(
-          { objectKey, status: statusImagem, descricaoVlm: caption },
+          { objectKey, status: statusImagem, descricaoVlm },
           conn,
         );
         const idOcorrencia = await this.problems.createOcorrencia(
@@ -100,7 +104,7 @@ export class ProblemsService {
           },
           conn,
         );
-        if (!match.matched) return { idOcorrencia, idOrdem: null };
+        if (!ia.aprovada) return { idOcorrencia, idOrdem: null };
 
         const idOrdem = await this.problems.createOrdemServico(
           idOcorrencia,
@@ -122,13 +126,7 @@ export class ProblemsService {
       });
     } catch (err) {
       // 5) Compensação: não deixa arquivo órfão no bucket.
-      await this.storage
-        .delete(objectKey)
-        .catch((delErr: Error) =>
-          this.logger.error(
-            `Falha ao remover objeto órfão ${objectKey}: ${delErr.message}`,
-          ),
-        );
+      await this.removeOrphan(objectKey);
       // Token válido, mas o usuário não existe mais.
       const e = err as { code?: string; message?: string };
       if (
@@ -143,12 +141,14 @@ export class ProblemsService {
     const base = {
       id: ids.idOcorrencia,
       idTipoOcorr: dto.idTipoOcorr,
-      idTipoSugerido: match.idTipoSugerido ?? null,
+      idTipoSugerido: ia.idTipoSugerido,
       latitude: dto.latitude,
       longitude: dto.longitude,
       cep: dto.cep,
       descricao: dto.descricao ?? null,
-      descricaoVlm: caption,
+      descricaoVlm,
+      rotuloIa: ia.rotulo,
+      confiancaIa: ia.confianca,
     };
 
     // 6) Resposta.
@@ -169,6 +169,16 @@ export class ProblemsService {
       imagemUrl: await this.storage.getUrl(objectKey),
       createdAt,
     };
+  }
+
+  private async removeOrphan(objectKey: string): Promise<void> {
+    await this.storage
+      .delete(objectKey)
+      .catch((err: Error) =>
+        this.logger.error(
+          `Falha ao remover objeto órfão ${objectKey}: ${err.message}`,
+        ),
+      );
   }
 
   async findOne(id: number): Promise<ProblemDetailDto> {

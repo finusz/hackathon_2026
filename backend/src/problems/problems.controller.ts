@@ -89,7 +89,7 @@ export class ProblemsController {
   @ApiUnprocessableEntityResponse({
     type: ProblemRejectedDto,
     description:
-      'Nenhuma palavra-chave casou com a legenda. A ocorrência fica gravada com a imagem rejeitada e sem ordem de serviço.',
+      'A IA não reconheceu um problema urbano na foto. A ocorrência fica gravada com a imagem rejeitada e sem ordem de serviço.',
   })
   @ApiServiceUnavailableResponse({
     description: 'Serviço VLM ou ViaCEP indisponível',

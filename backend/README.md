@@ -1,13 +1,13 @@
 # Problemas Urbanos — API (NestJS)
 
-O cidadão fotografa um problema de rua; uma IA descreve a foto e palavras-chave validam e
-classificam a ocorrência; o gestor público acompanha tudo no mapa, vê onde os problemas se
+O cidadão fotografa um problema de rua; uma IA (Moondream) olha a foto e classifica a
+ocorrência; o gestor público acompanha tudo no mapa, vê onde os problemas se
 concentram e quantas pessoas cada um afeta, e conduz a ordem de serviço até a conclusão.
 
 - **NestJS 11**, MySQL **sem ORM** (`mysql2/promise`, SQL parametrizado nos repositories)
 - Banco da equipe `hackathon_fatec` (`specs/hackathon_fatec.sql`) + scripts só aditivos em `db/`
 - **MinIO** para as fotos (ficam salvas localmente no volume do Docker; o banco guarda a chave)
-- **VLM** externa (FastAPI + Moondream) que devolve a legenda; a validação por palavras-chave é feita aqui
+- **VLM** do Felipe (`vlm/`, FastAPI + Moondream na nuvem): recebe a URL da foto e escolhe um rótulo; o backend liga o rótulo ao tipo (`rotulos_vlm`)
 - **ViaCEP** completa rua, bairro, cidade e UF quando o CEP é novo
 - **JWT** + `bcrypt`, papéis `CIDADAO` e `GESTOR`, Swagger em `/docs`
 
@@ -22,10 +22,11 @@ docker compose up -d --build
 | API | http://localhost:3000/docs | Swagger |
 | MinIO | http://localhost:9001 | console, `minioadmin` / `minioadmin` |
 | MySQL | `localhost:3306` | `app` / `app`, banco `hackathon_fatec` |
-| VLM stub | http://localhost:8000 | VLM de teste, ver abaixo |
+| VLM (Moondream) | http://localhost:8000 | precisa da API key em `vlm/.env` |
+| VLM stub | http://localhost:8001 | VLM de teste, sem API key |
 
 Na primeira subida o MySQL importa, em ordem: o banco da equipe, `db/001_ajustes_backend.sql`,
-`db/002_gestor_historico_esgoto.sql` e `db/003_seed_demo.sql`. Para recomeçar do zero:
+`db/002_gestor_historico_esgoto.sql`, `db/003_seed_demo.sql` e `db/004_rotulos_vlm.sql`. Para recomeçar do zero:
 
 ```bash
 docker compose down -v && docker compose up -d --build
@@ -44,15 +45,42 @@ docker compose down -v && docker compose up -d --build
 
 Os usuários do banco da equipe (`10000000001`…) não têm senha e não fazem login.
 
-### VLM stub e VLM real
+### IA de imagem (Moondream)
 
-Sem o serviço do Moondream, o compose sobe `vlm-stub/`, que responde no mesmo contrato
-(`POST /describe` → `{ caption }`). A legenda sai do texto `CAPTION=<legenda>` gravado dentro do
-arquivo (é assim que os testes escolhem o resultado) ou, se não houver, de
-`VLM_DEFAULT_CAPTION` (padrão `a pothole in the road`). Para usar a VLM real:
+Antes de subir, crie `vlm/.env` com a chave (o arquivo não vai para o git):
 
 ```bash
-VLM_URL=http://<host-da-vlm>:8000 docker compose up -d
+cp vlm/.env.example vlm/.env   # e preencha MOONDREAM_API_KEY
+docker compose up -d --build
+```
+
+No envio, a API grava a foto no MinIO e manda para a VLM uma URL interna
+(`http://minio:9000/...`) e a lista de rótulos de `rotulos_vlm`. A VLM responde
+`{ label, confidence, is_problem }`: `is_problem` falso (rótulo `not_a_problem` ou confiança
+abaixo de 0,4) recusa a ocorrência com `422`.
+
+| Rótulo | Tipo |
+|---|---|
+| `broken_streetlight` | Poste apagado |
+| `pothole` | Buraco na via |
+| `garbage_accumulation` | Lixo acumulado |
+| `water_leak` | Vazamento de água |
+| `broken_traffic_light` | Semáforo com defeito |
+| `fallen_branch` | Galho caído |
+| `clogged_drain` | Bueiro entupido |
+| `dangerous_tree`, `dangerous_branch` | Árvore em risco |
+| `damaged_sidewalk` | Calçada danificada |
+| `construction_debris` | Entulho em via pública |
+| `open_sewage` | Esgoto a céu aberto |
+
+`flooding`, `exposed_wiring` e `abandoned_vehicle` existem na VLM, mas não têm tipo no banco e
+não são enviados. Para usá-los, crie o tipo e acrescente a linha em `rotulos_vlm`.
+
+**Sem API key:** a VLM de teste (`vlm-stub/`) responde no mesmo contrato, com rótulo previsível
+(`LABEL=<rotulo>` gravado no arquivo ou `VLM_STUB_LABEL`, padrão `pothole`):
+
+```bash
+VLM_URL=http://vlm-stub:8000 docker compose up -d
 ```
 
 ### Dados de demonstração (`db/003_seed_demo.sql`)
@@ -84,8 +112,8 @@ VLM_URL=http://<host-da-vlm>:8000 docker compose up -d
 
 1. Confere o tipo e completa o endereço pelo CEP (`localidades`; se faltar o bairro, ViaCEP).
    CEP inexistente `400`; ViaCEP fora do ar `503`.
-2. A VLM descreve a foto e as palavras-chave de `palavras_chave` validam.
-3. Aprovada: grava a foto no MinIO, a ocorrência com as coordenadas, abre a ordem de serviço
+2. Grava a foto no MinIO e a VLM classifica (rótulo + confiança). Se a VLM falhar, a foto é apagada.
+3. Aprovada: grava a ocorrência com as coordenadas, abre a ordem de serviço
    (`aberta`) e registra o histórico. Recusada: `422` com a legenda; a foto fica guardada como
    `rejeitada` para auditoria, sem ordem de serviço e fora do mapa.
 
@@ -141,18 +169,19 @@ src/
 ├── users/            POST /users, PATCH /users/:id/papel
 ├── auth/             POST /auth/login, JwtAuthGuard, RolesGuard, @Roles
 ├── storage/          wrapper do MinIO (upload, delete, URL assinada)
-├── vision/           cliente HTTP da VLM + matcher de palavras-chave
+├── vision/           cliente HTTP da VLM + rótulos → tipos
 ├── problems/         envio, detalhe, ordem de serviço e histórico
 └── mapa/             pinos, DBSCAN (clusters) e contagem por bairro
 db/                   scripts aditivos sobre o banco da equipe
 minio/                Dockerfile do MinIO compilado do código-fonte
+vlm/                  VLM do Felipe (FastAPI + Moondream)
 vlm-stub/             VLM de teste
 ```
 
 ## Testes
 
 ```bash
-pnpm test        # unitários (matcher, DBSCAN, clusters, ordem de serviço, ViaCEP, papéis)
+pnpm test        # unitários (VLM, DBSCAN, clusters, ordem de serviço, ViaCEP, papéis)
 pnpm test:e2e    # smoke test sem infraestrutura (MinIO mockado)
-pnpm smoke       # ponta a ponta contra o docker compose: chama todas as rotas
+pnpm smoke       # ponta a ponta contra o docker compose (subido com VLM_URL=http://vlm-stub:8000)
 ```

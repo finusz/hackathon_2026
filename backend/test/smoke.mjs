@@ -1,7 +1,8 @@
 // Teste de ponta a ponta contra a stack do docker compose (API, MySQL, MinIO,
 // VLM stub e ViaCEP de verdade). Chama todas as rotas e confere os códigos.
 //
-//   docker compose up -d --build
+// Usa a VLM de teste, que dá resultado previsível e não precisa de API key:
+//   VLM_URL=http://vlm-stub:8000 docker compose up -d --build
 //   node test/smoke.mjs            (ou: pnpm smoke)
 //
 // API_URL muda o alvo (padrão http://localhost:3000). Cada execução cria dados
@@ -69,22 +70,22 @@ function chunk(type, data) {
   crc.writeUInt32BE(crc32(td));
   return Buffer.concat([len, td, crc]);
 }
-/** PNG 1×1 válido com a legenda que o VLM stub deve devolver. */
-function pngWithCaption(caption) {
+/** PNG 1×1 válido com o rótulo que o VLM stub deve devolver. */
+function pngWithLabel(label) {
   const ihdr = Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
   const idat = Buffer.from('789c63f8cfc0f01f0005fe02fe', 'hex');
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
-    chunk('tEXt', Buffer.from(`Comment\0CAPTION=${caption}\n`, 'latin1')),
+    chunk('tEXt', Buffer.from(`Comment\0LABEL=${label}\n`, 'latin1')),
     chunk('IDAT', idat),
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }
 
-function problemForm({ caption, cep = '06700000', idTipoOcorr = 2, lat = -23.6036, lng = -46.9196, file }) {
+function problemForm({ label = 'pothole', cep = '06700000', idTipoOcorr = 2, lat = -23.6036, lng = -46.9196, file }) {
   const form = new FormData();
-  const bytes = file ?? pngWithCaption(caption);
+  const bytes = file ?? pngWithLabel(label);
   form.append('imagem', new Blob([bytes], { type: 'image/png' }), 'foto.png');
   form.append('latitude', String(lat));
   form.append('longitude', String(lng));
@@ -139,11 +140,11 @@ async function main() {
   const idGestor = tGestor ? Number(jwtPayload(tGestor).sub) : 0;
 
   console.log('\nEnvio de ocorrência');
-  expectStatus('POST /problems sem token', await call('POST', '/problems', { form: problemForm({ caption: 'a pothole' }) }), 401);
-  const ok = await call('POST', '/problems', { token: tCidadao, form: problemForm({ caption: 'a big pothole in the road' }) });
+  expectStatus('POST /problems sem token', await call('POST', '/problems', { form: problemForm({}) }), 401);
+  const ok = await call('POST', '/problems', { token: tCidadao, form: problemForm({ label: 'pothole' }) });
   expectStatus('POST /problems aprovada', ok, 201);
   check('ordem de serviço aberta na criação', ok.data?.ordemServico?.status === 'aberta');
-  check('tipo sugerido pela IA = buraco (2)', ok.data?.idTipoSugerido === 2);
+  check('IA classificou como buraco (2)', ok.data?.idTipoSugerido === 2 && ok.data?.rotuloIa === 'pothole');
   const idOk = ok.data?.id;
   if (ok.data?.imagemUrl) {
     const foto = await fetch(ok.data.imagemUrl);
@@ -152,19 +153,19 @@ async function main() {
     check('foto salva no MinIO abre pela URL assinada', false, 'sem imagemUrl');
   }
 
-  const rej = await call('POST', '/problems', { token: tCidadao, form: problemForm({ caption: 'a cat sleeping on a sofa' }) });
+  const rej = await call('POST', '/problems', { token: tCidadao, form: problemForm({ label: 'not_a_problem' }) });
   expectStatus('POST /problems recusada pela IA', rej, 422);
-  check('422 traz a legenda da IA', rej.data?.descricaoVlm === 'a cat sleeping on a sofa');
+  check('422 traz o rótulo da IA', rej.data?.rotuloIa === 'not_a_problem');
   const idRej = rej.data?.id;
 
   expectStatus('POST /problems arquivo não é imagem', await call('POST', '/problems', { token: tCidadao, form: problemForm({ file: Buffer.from('isto não é uma imagem') }) }), 415);
-  expectStatus('POST /problems tipo inexistente', await call('POST', '/problems', { token: tCidadao, form: problemForm({ caption: 'a pothole', idTipoOcorr: 999 }) }), 400);
+  expectStatus('POST /problems tipo inexistente', await call('POST', '/problems', { token: tCidadao, form: problemForm({ idTipoOcorr: 999 }) }), 400);
 
-  const sewer = await call('POST', '/problems', { token: tCidadao, form: problemForm({ caption: 'raw sewage running in the street', cep: '01001000', idTipoOcorr: idEsgoto, lat: -23.5503, lng: -46.6340 }) });
+  const sewer = await call('POST', '/problems', { token: tCidadao, form: problemForm({ label: 'open_sewage', cep: '01001000', idTipoOcorr: idEsgoto, lat: -23.5503, lng: -46.6340 }) });
   expectStatus('POST /problems com CEP fora do banco (ViaCEP)', sewer, 201);
   check('tipo sugerido = esgoto a céu aberto', sewer.data?.idTipoSugerido === idEsgoto);
   const idSewer = sewer.data?.id;
-  expectStatus('POST /problems CEP inexistente', await call('POST', '/problems', { token: tCidadao, form: problemForm({ caption: 'a pothole', cep: '99999999' }) }), 400);
+  expectStatus('POST /problems CEP inexistente', await call('POST', '/problems', { token: tCidadao, form: problemForm({ cep: '99999999' }) }), 400);
 
   console.log('\nDetalhe da ocorrência');
   const det = await call('GET', `/problems/${idSewer}`, { token: tCidadao });
@@ -202,7 +203,7 @@ async function main() {
   const relogin = await call('POST', '/auth/login', { json: { cpf, senha: novo.senha } });
   const tPromovido = relogin.data?.accessToken;
   check('novo papel vale no próximo login', tPromovido && jwtPayload(tPromovido).papel === 'GESTOR');
-  const extra = await call('POST', '/problems', { token: tCidadao, form: problemForm({ caption: 'a pothole' }) });
+  const extra = await call('POST', '/problems', { token: tCidadao, form: problemForm({}) });
   expectStatus('gestor promovido conduz a OS', await st(extra.data?.id, tPromovido, 'em_andamento'), 200);
   expectStatus('PATCH /users/:id/papel rebaixa de volta', await papel(idNovo, tGestor, 'CIDADAO'), 200);
 

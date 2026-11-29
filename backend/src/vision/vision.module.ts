@@ -1,12 +1,11 @@
 import { HttpModule } from '@nestjs/axios';
 import { Module } from '@nestjs/common';
-import { KeywordsRepository } from './keywords.repository';
-import { ProblemMatcherService } from './problem-matcher.service';
+import { RotulosRepository } from './rotulos.repository';
 import { VisionService } from './vision.service';
 
 @Module({
   imports: [HttpModule],
-  providers: [VisionService, KeywordsRepository, ProblemMatcherService],
-  exports: [VisionService, ProblemMatcherService],
+  providers: [VisionService, RotulosRepository],
+  exports: [VisionService],
 })
 export class VisionModule {}

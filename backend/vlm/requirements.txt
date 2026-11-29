@@ -1,0 +1,7 @@
+# Lista do Felipe (moondream_vlm.py), com as versões travadas para a imagem ser reproduzível.
+fastapi==0.115.14
+uvicorn==0.32.1
+pydantic==2.14.4
+pillow==11.3.0
+python-dotenv==1.2.4
+moondream==2.6.1

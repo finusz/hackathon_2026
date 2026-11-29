@@ -10,7 +10,6 @@ import { LocalidadesRepository } from '../localidades/localidades.repository';
 import { LocalidadesService } from '../localidades/localidades.service';
 import { StorageService } from '../storage/storage.service';
 import { TiposOcorrenciaRepository } from '../tipos-ocorrencia/tipos-ocorrencia.repository';
-import { ProblemMatcherService } from '../vision/problem-matcher.service';
 import { VisionService } from '../vision/vision.service';
 import { CreateProblemDto } from './dto/create-problem.dto';
 import { ValidatedImage } from './pipes/image-file.pipe';
@@ -53,9 +52,13 @@ describe('ProblemsService', () => {
   let localidades: { save: jest.Mock };
   let enderecos: { resolve: jest.Mock };
   let tipos: { findById: jest.Mock };
-  let storage: { upload: jest.Mock; delete: jest.Mock; getUrl: jest.Mock };
-  let vision: { describe: jest.Mock };
-  let matcher: { match: jest.Mock };
+  let storage: {
+    upload: jest.Mock;
+    delete: jest.Mock;
+    getUrl: jest.Mock;
+    getInternalUrl: jest.Mock;
+  };
+  let vision: { classify: jest.Mock };
   let service: ProblemsService;
 
   beforeEach(() => {
@@ -82,15 +85,14 @@ describe('ProblemsService', () => {
       upload: jest.fn().mockResolvedValue('problems/abc.jpg'),
       delete: jest.fn().mockResolvedValue(undefined),
       getUrl: jest.fn().mockResolvedValue('http://minio/signed'),
+      getInternalUrl: jest.fn().mockResolvedValue('http://minio:9000/interna'),
     };
     vision = {
-      describe: jest.fn().mockResolvedValue({ caption: 'a pothole' }),
-    };
-    matcher = {
-      match: jest.fn().mockResolvedValue({
-        matched: true,
+      classify: jest.fn().mockResolvedValue({
+        aprovada: true,
+        rotulo: 'pothole',
+        confianca: 0.87,
         idTipoSugerido: 2,
-        palavras: ['pothole'],
       }),
     };
 
@@ -102,7 +104,6 @@ describe('ProblemsService', () => {
       tipos as unknown as TiposOcorrenciaRepository,
       storage as unknown as StorageService,
       vision as unknown as VisionService,
-      matcher as unknown as ProblemMatcherService,
     );
   });
 
@@ -115,7 +116,7 @@ describe('ProblemsService', () => {
       {
         objectKey: 'problems/abc.jpg',
         status: StatusImagem.APROVADA,
-        descricaoVlm: 'a pothole',
+        descricaoVlm: 'pothole (confiança 0.87)',
       },
       conn,
     );
@@ -149,11 +150,19 @@ describe('ProblemsService', () => {
       ordemServico: { id: 41, status: StatusOrdem.ABERTA },
       idTipoSugerido: 2,
       imagemUrl: 'http://minio/signed',
+      rotuloIa: 'pothole',
+      confiancaIa: 0.87,
     });
+    expect(vision.classify).toHaveBeenCalledWith('http://minio:9000/interna');
   });
 
   it('rejeitada: grava como rejeitada, sem ordem de serviço, e responde 422', async () => {
-    matcher.match.mockResolvedValue({ matched: false, palavras: [] });
+    vision.classify.mockResolvedValue({
+      aprovada: false,
+      rotulo: 'not_a_problem',
+      confianca: 0.91,
+      idTipoSugerido: null,
+    });
 
     const err = await service.create(7, dto, image).catch((e: unknown) => e);
 
@@ -162,7 +171,8 @@ describe('ProblemsService', () => {
       id: 31,
       statusImagem: StatusImagem.REJEITADA,
       idTipoSugerido: null,
-      descricaoVlm: 'a pothole',
+      descricaoVlm: 'not_a_problem (confiança 0.91)',
+      rotuloIa: 'not_a_problem',
     });
     expect(problems.createImagem).toHaveBeenCalledWith(
       expect.objectContaining({ status: StatusImagem.REJEITADA }),
@@ -179,7 +189,7 @@ describe('ProblemsService', () => {
     await expect(service.create(7, dto, image)).rejects.toBeInstanceOf(
       BadRequestException,
     );
-    expect(vision.describe).not.toHaveBeenCalled();
+    expect(vision.classify).not.toHaveBeenCalled();
     expect(storage.upload).not.toHaveBeenCalled();
   });
 
@@ -191,6 +201,15 @@ describe('ProblemsService', () => {
     expect(storage.delete).toHaveBeenCalledWith('problems/abc.jpg');
   });
 
+  it('remove o objeto do MinIO se a VLM falhar', async () => {
+    const vlmError = new Error('VLM fora do ar');
+    vision.classify.mockRejectedValue(vlmError);
+
+    await expect(service.create(7, dto, image)).rejects.toBe(vlmError);
+    expect(storage.delete).toHaveBeenCalledWith('problems/abc.jpg');
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
   it('CEP não encontrado no ViaCEP: 400 sem chamar a VLM', async () => {
     enderecos.resolve.mockRejectedValue(
       new BadRequestException('CEP não encontrado'),
@@ -199,7 +218,7 @@ describe('ProblemsService', () => {
     await expect(service.create(7, dto, image)).rejects.toBeInstanceOf(
       BadRequestException,
     );
-    expect(vision.describe).not.toHaveBeenCalled();
+    expect(vision.classify).not.toHaveBeenCalled();
   });
 
   describe('updateStatus', () => {

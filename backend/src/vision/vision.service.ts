@@ -9,12 +9,28 @@ import { ConfigService } from '@nestjs/config';
 import { isAxiosError } from 'axios';
 import { firstValueFrom } from 'rxjs';
 import { EnvironmentVariables } from '../config/env.validation';
+import { RotulosRepository } from './rotulos.repository';
 
-export interface DescribeResult {
-  caption: string;
+/** Resposta de `POST /classify` da VLM (vlm/moondream_vlm.py). */
+export interface ClassifyResponse {
+  label: string;
+  confidence: number;
+  is_problem: boolean;
 }
 
-/** Cliente HTTP do serviço VLM (FastAPI). Só devolve a legenda da imagem. */
+export interface Classificacao {
+  /** A VLM considerou um problema urbano (rótulo != not_a_problem e confiança ≥ 0,4). */
+  aprovada: boolean;
+  rotulo: string;
+  confianca: number;
+  /** Tipo do banco ligado ao rótulo (null para not_a_problem). */
+  idTipoSugerido: number | null;
+}
+
+/**
+ * Cliente da VLM. A VLM baixa a imagem pela URL (precisa estar em
+ * ALLOWED_HOSTS dela) e escolhe um dos rótulos enviados.
+ */
 @Injectable()
 export class VisionService {
   private readonly logger = new Logger(VisionService.name);
@@ -23,33 +39,33 @@ export class VisionService {
 
   constructor(
     private readonly http: HttpService,
+    private readonly rotulos: RotulosRepository,
     config: ConfigService<EnvironmentVariables, true>,
   ) {
     this.baseUrl = config.get('VLM_URL', { infer: true }).replace(/\/+$/, '');
     this.timeout = config.get('VLM_TIMEOUT_MS', { infer: true });
   }
 
-  async describe(buffer: Buffer, mimeType: string): Promise<DescribeResult> {
-    const form = new FormData();
-    const ext = mimeType === 'image/png' ? 'png' : 'jpg';
-    form.append(
-      'imagem',
-      new Blob([new Uint8Array(buffer)], { type: mimeType }),
-      `imagem.${ext}`,
-    );
-
-    try {
-      const { data } = await firstValueFrom(
-        this.http.post<DescribeResult>(`${this.baseUrl}/describe`, form, {
-          timeout: this.timeout,
-        }),
+  async classify(imageUrl: string): Promise<Classificacao> {
+    const rotulos = await this.rotulos.findAll();
+    if (rotulos.length === 0) {
+      this.logger.error('Tabela rotulos_vlm vazia');
+      throw new ServiceUnavailableException(
+        'Classificação indisponível: nenhum tipo configurado para a IA.',
       );
-      if (typeof data?.caption !== 'string') {
-        throw new Error('Resposta da VLM sem "caption"');
-      }
-      return { caption: data.caption };
+    }
+
+    let data: ClassifyResponse;
+    try {
+      ({ data } = await firstValueFrom(
+        this.http.post<ClassifyResponse>(
+          `${this.baseUrl}/classify`,
+          { image_url: imageUrl, labels: rotulos.map((r) => r.rotulo) },
+          { timeout: this.timeout },
+        ),
+      ));
     } catch (err) {
-      // 400 da VLM = a imagem não pôde ser aberta (passou pela checagem de
+      // 400 = a VLM não conseguiu abrir a imagem (passou pela checagem de
       // bytes mágicos, mas está corrompida).
       if (isAxiosError(err) && err.response?.status === 400) {
         throw new BadRequestException('Imagem inválida');
@@ -59,5 +75,24 @@ export class VisionService {
         'Serviço de análise de imagem indisponível. Tente novamente.',
       );
     }
+
+    if (
+      typeof data?.label !== 'string' ||
+      typeof data.confidence !== 'number' ||
+      typeof data.is_problem !== 'boolean'
+    ) {
+      this.logger.error(`Resposta inesperada da VLM: ${JSON.stringify(data)}`);
+      throw new ServiceUnavailableException(
+        'Serviço de análise de imagem indisponível. Tente novamente.',
+      );
+    }
+
+    const tipo = rotulos.find((r) => r.rotulo === data.label);
+    return {
+      aprovada: data.is_problem && tipo !== undefined,
+      rotulo: data.label,
+      confianca: data.confidence,
+      idTipoSugerido: tipo?.idTipoOcorr ?? null,
+    };
   }
 }

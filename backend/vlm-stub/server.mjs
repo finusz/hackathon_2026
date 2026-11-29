@@ -1,15 +1,16 @@
-// VLM de mentira para rodar o projeto sem o serviço real (FastAPI + Moondream).
-// Mesmo contrato: POST /describe (multipart, campo `imagem`) → { caption }.
+// VLM de mentira para testar sem o Moondream (e sem API key).
+// Mesmo contrato da VLM real (vlm/moondream_vlm.py):
+//   POST /classify { image_url, labels } → { label, confidence, is_problem }
 //
-// A legenda sai, nesta ordem:
-//   1. do texto `CAPTION=<legenda>` gravado dentro do arquivo (as imagens de
-//      teste em test/fixtures trazem isso num chunk de texto do PNG);
-//   2. da variável DEFAULT_CAPTION.
-// Assim o resultado é previsível: a mesma imagem sempre recebe a mesma legenda.
+// Baixa a imagem pela URL, como a real, e escolhe o rótulo nesta ordem:
+//   1. texto `LABEL=<rotulo>` gravado dentro do arquivo (as imagens do
+//      test/smoke.mjs trazem isso num chunk de texto do PNG);
+//   2. variável DEFAULT_LABEL (padrão pothole).
+// O resultado é previsível: a mesma imagem sempre recebe o mesmo rótulo.
 import { createServer } from 'node:http';
 
 const PORT = Number(process.env.PORT ?? 8000);
-const DEFAULT_CAPTION = process.env.DEFAULT_CAPTION ?? 'a pothole in the road';
+const DEFAULT_LABEL = process.env.DEFAULT_LABEL ?? 'pothole';
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -29,13 +30,39 @@ createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     return json(res, 200, { status: 'ok', stub: true });
   }
-  if (req.method === 'POST' && req.url === '/describe') {
-    const body = await readBody(req);
-    if (body.length === 0) return json(res, 400, { detail: 'imagem ausente' });
-    const embedded = body.toString('latin1').match(/CAPTION=([^\x00\r\n]{1,300})/);
-    const caption = embedded ? embedded[1].trim() : DEFAULT_CAPTION;
-    console.log(`describe: ${body.length} bytes → "${caption}"`);
-    return json(res, 200, { caption });
+  if (req.method !== 'POST' || req.url !== '/classify') {
+    return json(res, 404, { detail: 'not found' });
   }
-  json(res, 404, { detail: 'not found' });
+
+  let payload;
+  try {
+    payload = JSON.parse((await readBody(req)).toString('utf8'));
+  } catch {
+    return json(res, 400, { detail: 'JSON inválido' });
+  }
+  const { image_url: imageUrl, labels } = payload ?? {};
+  if (typeof imageUrl !== 'string' || !Array.isArray(labels) || labels.length === 0) {
+    return json(res, 400, { detail: "JSON inválido: verifique 'image_url' e 'labels'." });
+  }
+
+  let image;
+  try {
+    const r = await fetch(imageUrl);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    image = Buffer.from(await r.arrayBuffer());
+  } catch (err) {
+    console.error(`falha ao baixar ${imageUrl}: ${err.message}`);
+    return json(res, 502, { detail: 'Falha ao baixar a imagem.' });
+  }
+
+  const embedded = image.toString('latin1').match(/LABEL=([a-z0-9_]{1,60})/);
+  const label = embedded ? embedded[1] : DEFAULT_LABEL;
+  const allowed = [...labels, 'not_a_problem'];
+  if (!allowed.includes(label)) {
+    return json(res, 502, { detail: 'Resposta do modelo sem um label claro.' });
+  }
+  const confidence = 0.9;
+  const isProblem = label !== 'not_a_problem';
+  console.log(`classify: ${image.length} bytes → ${label} (${confidence})`);
+  return json(res, 200, { label, confidence, is_problem: isProblem });
 }).listen(PORT, () => console.log(`vlm-stub ouvindo em :${PORT}`));

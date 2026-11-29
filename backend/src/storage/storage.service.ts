@@ -77,6 +77,14 @@ export class StorageService implements OnModuleInit {
   }
 
   /**
+   * URL assinada com o host interno do MinIO (MINIO_ENDPOINT), para outro
+   * serviço da mesma rede baixar o objeto, como a VLM. Vale 5 minutos.
+   */
+  getInternalUrl(objectKey: string): Promise<string> {
+    return this.client.presignedGetObject(this.bucket, objectKey, 300);
+  }
+
+  /**
    * URL assinada com validade curta (MINIO_URL_EXPIRES_IN). Valores que já
    * são URLs (registros antigos do seed em `imagens.url`) voltam como estão.
    */

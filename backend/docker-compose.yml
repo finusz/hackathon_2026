@@ -2,7 +2,8 @@
 #   API      http://localhost:3000/docs
 #   MinIO    http://localhost:9001 (console, minioadmin/minioadmin) — fotos ficam no volume minio-data
 #   MySQL    localhost:3306 (root/root, app/app) — banco hackathon_fatec já com os scripts de db/
-#   VLM      http://localhost:8000 (stub; para usar a VLM real: VLM_URL=http://host:porta docker compose up -d)
+#   VLM      http://localhost:8000 (Moondream; a API key vai em vlm/.env, ver vlm/.env.example)
+#   VLM stub http://localhost:8001 (sem API key; use com VLM_URL=http://vlm-stub:8000)
 #
 # O banco é criado só na primeira subida (volume mysql-data vazio). Para recriar
 # do zero: `docker compose down -v && docker compose up -d --build`.
@@ -24,6 +25,7 @@ services:
       - ./db/001_ajustes_backend.sql:/docker-entrypoint-initdb.d/02_ajustes_backend.sql:ro
       - ./db/002_gestor_historico_esgoto.sql:/docker-entrypoint-initdb.d/03_gestor_historico_esgoto.sql:ro
       - ./db/003_seed_demo.sql:/docker-entrypoint-initdb.d/04_seed_demo.sql:ro
+      - ./db/004_rotulos_vlm.sql:/docker-entrypoint-initdb.d/05_rotulos_vlm.sql:ro
     healthcheck:
       test: ['CMD', 'mysqladmin', 'ping', '-h', '127.0.0.1', '-uroot', '-proot']
       interval: 5s
@@ -51,12 +53,25 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # VLM do Felipe (FastAPI + Moondream na nuvem). Baixa a foto do MinIO.
+  vlm:
+    build: ./vlm
+    env_file:
+      - path: ./vlm/.env
+        required: false
+    environment:
+      ALLOWED_HOSTS: minio:9000
+    ports:
+      - '8000:8000'
+    restart: unless-stopped
+
+  # VLM de teste, sem API key: rótulo previsível (ver vlm-stub/server.mjs).
   vlm-stub:
     build: ./vlm-stub
     environment:
-      DEFAULT_CAPTION: ${VLM_DEFAULT_CAPTION:-a pothole in the road}
+      DEFAULT_LABEL: ${VLM_STUB_LABEL:-pothole}
     ports:
-      - '8000:8000'
+      - '8001:8000'
     restart: unless-stopped
 
   api:
@@ -78,8 +93,8 @@ services:
       MINIO_USE_SSL: 'false'
       # Host que o navegador/app enxerga para abrir as fotos (URL assinada).
       MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-http://localhost:9000}
-      VLM_URL: ${VLM_URL:-http://vlm-stub:8000}
-      VLM_TIMEOUT_MS: 15000
+      VLM_URL: ${VLM_URL:-http://vlm:8000}
+      VLM_TIMEOUT_MS: 30000
       VIACEP_URL: ${VIACEP_URL:-https://viacep.com.br/ws}
     ports:
       - '3000:3000'
@@ -88,7 +103,7 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-      vlm-stub:
+      vlm:
         condition: service_started
     restart: unless-stopped
 
